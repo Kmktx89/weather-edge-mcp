@@ -41,14 +41,18 @@ class CityConfig:
 # api.weather.gov/points/<station lat,lon>. The prior grids were mislocated 13-77 km
 # from their settlement stations (Miami was in the Everglades, Chicago on the cool
 # lakefront, LA inland Downtown) — the dominant source of phantom forecast "edge".
-# forecast_bias reset to 0.0: the old biases were hand-tuned against the wrong grids
-# and are meaningless on the corrected points. Re-tune empirically vs settlement data.
+# Biases were reset to 0.0 after the grid fix (old values were tuned to the wrong grids).
+# sigma/bias calibration 2026-05-25 from Kalshi market-implied dispersion (1-day sample,
+# not a forecast-error backtest): NYC sigma 3.0->2.2 (center already matched market mode);
+# LA sigma 3.5->2.0 + bias 0->+2.0 (corrected LAX grid ran ~2.6F cool vs market mean and
+# the prior day's realized high; +2.0 closes ~75% of the gap as a conservative prior).
+# Re-validate sigma/bias against realized settlement history when available.
 CITIES: dict[str, CityConfig] = {
-    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 34, 45, "KXHIGHNY", 3.0, 0.0),
+    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 34, 45, "KXHIGHNY", 2.2, 0.0),
     "chicago": CityConfig("chicago", "Chicago", "Midway", "KMDW", "LOT", 72, 69, "KXHIGHCHI", 3.0, 0.0),
     "denver": CityConfig("denver", "Denver", "Denver", "KDEN", "BOU", 75, 66, "KXHIGHDEN", 4.0, 0.0),
     "miami": CityConfig("miami", "Miami", "MIA Airport", "KMIA", "MFL", 106, 51, "KXHIGHMIA", 3.5, 0.0),
-    "la": CityConfig("la", "Los Angeles", "Los Angeles (LAX)", "KLAX", "LOX", 148, 41, "KXHIGHLAX", 3.5, 0.0),
+    "la": CityConfig("la", "Los Angeles", "Los Angeles (LAX)", "KLAX", "LOX", 148, 41, "KXHIGHLAX", 2.0, 2.0),
 }
 
 # City-local timezones — used to decide which event is "today" (settling, high
