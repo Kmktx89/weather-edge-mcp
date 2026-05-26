@@ -36,12 +36,19 @@ class CityConfig:
     forecast_bias: float
 
 
+# NWS forecast grid (nws_office, nws_grid_x, nws_grid_y) MUST resolve to the same
+# point as the Kalshi settlement station (metar_station). Verified 2026-05-25 via
+# api.weather.gov/points/<station lat,lon>. The prior grids were mislocated 13-77 km
+# from their settlement stations (Miami was in the Everglades, Chicago on the cool
+# lakefront, LA inland Downtown) — the dominant source of phantom forecast "edge".
+# forecast_bias reset to 0.0: the old biases were hand-tuned against the wrong grids
+# and are meaningless on the corrected points. Re-tune empirically vs settlement data.
 CITIES: dict[str, CityConfig] = {
-    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 33, 37, "KXHIGHNY", 3.0, -1.0),
-    "chicago": CityConfig("chicago", "Chicago", "Midway", "KMDW", "LOT", 76, 73, "KXHIGHCHI", 3.0, -0.5),
-    "denver": CityConfig("denver", "Denver", "Denver", "KDEN", "BOU", 62, 60, "KXHIGHDEN", 4.0, 0.0),
-    "miami": CityConfig("miami", "Miami", "MIA Airport", "KMIA", "MFL", 75, 54, "KXHIGHMIA", 3.5, -3.0),
-    "la": CityConfig("la", "Los Angeles", "Los Angeles Downtown", "KLAX", "LOX", 154, 44, "KXHIGHLAX", 3.5, 0.0),
+    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 34, 45, "KXHIGHNY", 3.0, 0.0),
+    "chicago": CityConfig("chicago", "Chicago", "Midway", "KMDW", "LOT", 72, 69, "KXHIGHCHI", 3.0, 0.0),
+    "denver": CityConfig("denver", "Denver", "Denver", "KDEN", "BOU", 75, 66, "KXHIGHDEN", 4.0, 0.0),
+    "miami": CityConfig("miami", "Miami", "MIA Airport", "KMIA", "MFL", 106, 51, "KXHIGHMIA", 3.5, 0.0),
+    "la": CityConfig("la", "Los Angeles", "Los Angeles (LAX)", "KLAX", "LOX", 148, 41, "KXHIGHLAX", 3.5, 0.0),
 }
 
 # City-local timezones — used to decide which event is "today" (settling, high
