@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "weather-edge-mcp"
-version = "0.2.1"
+version = "0.3.0"
 description = "MCP server for calibrated Kalshi weather-market signals."
 readme = "README.md"
 license = "MIT"
@@ -29,6 +29,7 @@ dependencies = [
   "httpx>=0.24.0",
   "fastapi>=0.115.0",
   "uvicorn>=0.30.0",
+  "tzdata>=2024.1",
 ]
 
 [project.urls]

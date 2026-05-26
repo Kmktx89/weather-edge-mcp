@@ -5,8 +5,9 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -14,6 +15,11 @@ NWS_BASE = "https://api.weather.gov"
 KALSHI_BASE = "https://api.elections.kalshi.com/trade-api/v2"
 AVIATION_WEATHER_BASE = "https://aviationweather.gov/api/data/metar"
 CACHE_TTL = 300
+# Liquidity gate: a verdict is only assigned to markets with a real two-sided
+# quote. Penny one-sided quotes (bid=0, ask=0.01) are the dominant source of
+# fabricated "edge" and must not be flagged as tradeable.
+MIN_VOLUME = 100
+MAX_SPREAD = 0.10
 
 
 @dataclass(frozen=True)
@@ -35,7 +41,17 @@ CITIES: dict[str, CityConfig] = {
     "chicago": CityConfig("chicago", "Chicago", "Midway", "KMDW", "LOT", 76, 73, "KXHIGHCHI", 3.0, -0.5),
     "denver": CityConfig("denver", "Denver", "Denver", "KDEN", "BOU", 62, 60, "KXHIGHDEN", 4.0, 0.0),
     "miami": CityConfig("miami", "Miami", "MIA Airport", "KMIA", "MFL", 75, 54, "KXHIGHMIA", 3.5, -3.0),
-    "la": CityConfig("la", "Los Angeles", "Los Angeles Downtown", "KLAX", "LOX", 154, 44, "HIGHLA", 3.5, 0.0),
+    "la": CityConfig("la", "Los Angeles", "Los Angeles Downtown", "KLAX", "LOX", 154, 44, "KXHIGHLAX", 3.5, 0.0),
+}
+
+# City-local timezones — used to decide which event is "today" (settling, high
+# already realizing) versus strictly future. UTC would misclassify in the evening.
+_CITY_TZ: dict[str, str] = {
+    "nyc": "America/New_York",
+    "chicago": "America/Chicago",
+    "denver": "America/Denver",
+    "miami": "America/New_York",
+    "la": "America/Los_Angeles",
 }
 
 _cache: dict[str, dict[str, Any]] = {}
@@ -87,29 +103,163 @@ def compute_probability(
     return 0.0
 
 
-async def fetch_nws_forecast(city_key: str) -> dict[str, Any] | None:
-    cached = get_cached(f"nws_{city_key}")
+def parse_event_date(ticker: str) -> str | None:
+    """Extract the settlement date (ISO) from a Kalshi event/market ticker.
+
+    e.g. 'KXHIGHNY-26MAY26' or 'KXHIGHNY-26MAY26-T84' -> '2026-05-26'.
+    """
+    match = re.search(r"(\d{2}[A-Za-z]{3}\d{2})", ticker)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%y%b%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def score_market(market: dict[str, Any], forecast_high: float, cfg: CityConfig) -> dict[str, Any] | None:
+    """Score one Kalshi market against a forecast high. Returns None if unpriceable.
+
+    Applies a liquidity gate: a verdict is assigned only to markets with a real
+    two-sided quote (bid > 0, ask > 0), a spread within MAX_SPREAD, and volume at
+    or above MIN_VOLUME. One-sided penny quotes get tradeable=False and no verdict.
+    """
+    subtitle = market.get("subtitle", market.get("yes_sub_title", ""))
+    yes_bid = float(market.get("yes_bid_dollars", 0) or 0)
+    yes_ask = float(market.get("yes_ask_dollars", 0) or 0)
+    volume = float(market.get("volume_fp", market.get("volume", 0)) or 0)
+
+    is_over = "or above" in subtitle.lower() or "greater" in market.get("strike_type", "")
+    is_under = "or below" in subtitle.lower()
+    low_f = high_f = None
+    nums = re.findall(r"(\d+)", subtitle)
+    if is_over and nums:
+        low_f = int(nums[0])
+    elif is_under and nums:
+        high_f = int(nums[0])
+    elif len(nums) >= 2:
+        low_f, high_f = int(nums[0]), int(nums[1])
+
+    nws_prob = compute_probability(
+        forecast_high,
+        low_f,
+        high_f,
+        is_over,
+        is_under,
+        sigma=cfg.sigma,
+        forecast_bias=cfg.forecast_bias,
+    )
+    mid_price = (yes_bid + yes_ask) / 2 if yes_ask > 0 else yes_bid
+    if mid_price <= 0:
+        return None
+
+    edge = nws_prob - mid_price
+    fee = 0.07 * mid_price * (1 - mid_price)
+    net_ev = nws_prob * (1 - yes_ask) - (1 - nws_prob) * yes_ask - fee if yes_ask > 0 else 0
+
+    spread = yes_ask - yes_bid
+    tradeable = yes_bid > 0 and yes_ask > 0 and spread <= MAX_SPREAD and volume >= MIN_VOLUME
+    if tradeable:
+        verdict = "STRONG" if net_ev > 0.05 else ("GOOD" if net_ev > 0.02 else ("MARGINAL" if net_ev > 0 else ""))
+    else:
+        verdict = ""
+
+    return {
+        "ticker": market.get("ticker", ""),
+        "bucket": subtitle,
+        "nws_high": forecast_high,
+        "nws_prob": round(nws_prob * 100, 1),
+        "market_price": round(mid_price * 100, 1),
+        "edge": round(edge * 100, 1),
+        "net_ev_cents": round(net_ev * 100, 1),
+        "volume": int(volume),
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "tradeable": tradeable,
+        "verdict": verdict,
+    }
+
+
+def build_event_signals(
+    markets: list[dict[str, Any]],
+    forecasts: dict[str, dict[str, Any]],
+    cfg: CityConfig,
+    today: date,
+) -> list[dict[str, Any]]:
+    """Group markets by settlement event and score each future event against its
+    own forecast day.
+
+    Events settling today or earlier are excluded (the high is already realized,
+    so forecast-vs-market "edge" is noise). Events without a matching forecast day
+    (beyond the NWS horizon) are excluded. Returned blocks are sorted by date.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for market in markets:
+        event_date = parse_event_date(market.get("event_ticker", ""))
+        if not event_date or event_date not in forecasts:
+            continue
+        if date.fromisoformat(event_date) <= today:
+            continue
+        grouped.setdefault(event_date, []).append(market)
+
+    blocks: list[dict[str, Any]] = []
+    for event_date in sorted(grouped):
+        forecast = forecasts[event_date]
+        signals = [
+            signal
+            for signal in (score_market(market, forecast["high_f"], cfg) for market in grouped[event_date])
+            if signal
+        ]
+        signals.sort(key=lambda signal: signal["net_ev_cents"], reverse=True)
+        blocks.append(
+            {
+                "event_ticker": grouped[event_date][0].get("event_ticker", ""),
+                "date": event_date,
+                "forecast": forecast,
+                "signals": signals,
+            }
+        )
+    return blocks
+
+
+async def fetch_nws_forecasts(city_key: str) -> dict[str, dict[str, Any]]:
+    """Fetch all daytime forecast periods, keyed by ISO date.
+
+    Each Kalshi event must be scored against the forecast for its own settlement
+    day — so we need every available day, not just the soonest one.
+    """
+    cached = get_cached(f"nws_all_{city_key}")
     if cached:
         return cached
     cfg = CITIES[city_key]
     url = f"{NWS_BASE}/gridpoints/{cfg.nws_office}/{cfg.nws_grid_x},{cfg.nws_grid_y}/forecast"
+    forecasts: dict[str, dict[str, Any]] = {}
     async with httpx.AsyncClient(timeout=10) as client:
         try:
             resp = await client.get(url, headers={"User-Agent": "weather-edge-mcp"})
             if resp.status_code != 200:
-                return None
+                return {}
             for period in resp.json().get("properties", {}).get("periods", []):
                 if period["isDaytime"]:
-                    result = {
+                    day = period["startTime"][:10]
+                    forecasts[day] = {
                         "high_f": period["temperature"],
-                        "date": period["startTime"][:10],
+                        "date": day,
                         "forecast": period["shortForecast"],
                     }
-                    set_cached(f"nws_{city_key}", result)
-                    return result
         except Exception:
-            return None
-    return None
+            return {}
+    if forecasts:
+        set_cached(f"nws_all_{city_key}", forecasts)
+    return forecasts
+
+
+async def fetch_nws_forecast(city_key: str) -> dict[str, Any] | None:
+    """Soonest daytime forecast period (used by the standalone get_forecast tool)."""
+    forecasts = await fetch_nws_forecasts(city_key)
+    if not forecasts:
+        return None
+    return forecasts[min(forecasts)]
 
 
 async def fetch_kalshi_markets(city_key: str) -> list[dict[str, Any]]:
@@ -121,7 +271,7 @@ async def fetch_kalshi_markets(city_key: str) -> list[dict[str, Any]]:
         try:
             resp = await client.get(
                 f"{KALSHI_BASE}/markets",
-                params={"series_ticker": cfg.kalshi_series, "status": "open", "limit": 20},
+                params={"series_ticker": cfg.kalshi_series, "status": "open", "limit": 200},
             )
             if resp.status_code == 200:
                 markets = resp.json().get("markets", [])
@@ -158,82 +308,57 @@ async def fetch_station_observation(city_key: str) -> dict[str, Any]:
         return result
 
 
-async def compute_signals(city_key: str) -> dict[str, Any]:
-    cached = get_cached(f"signals_{city_key}")
+async def compute_event_signals(city_key: str) -> dict[str, Any]:
+    """Per-event signals for one city: one block per strictly-future settlement
+    event, each scored against the forecast for its own day.
+    """
+    cached = get_cached(f"events_{city_key}")
     if cached:
         return cached
 
     cfg = CITIES[city_key]
-    forecast = await fetch_nws_forecast(city_key)
-    if not forecast:
-        return {"city": city_key, "error": "NWS unavailable", "signals": []}
-
-    markets = await fetch_kalshi_markets(city_key)
-    signals: list[dict[str, Any]] = []
-
-    for market in markets:
-        subtitle = market.get("subtitle", market.get("yes_sub_title", ""))
-        yes_bid = float(market.get("yes_bid_dollars", 0) or 0)
-        yes_ask = float(market.get("yes_ask_dollars", 0) or 0)
-        volume = float(market.get("volume_fp", market.get("volume", 0)) or 0)
-
-        is_over = "or above" in subtitle.lower() or "greater" in market.get("strike_type", "")
-        is_under = "or below" in subtitle.lower()
-        low_f = high_f = None
-        nums = re.findall(r"(\d+)", subtitle)
-        if is_over and nums:
-            low_f = int(nums[0])
-        elif is_under and nums:
-            high_f = int(nums[0])
-        elif len(nums) >= 2:
-            low_f, high_f = int(nums[0]), int(nums[1])
-
-        nws_prob = compute_probability(
-            forecast["high_f"],
-            low_f,
-            high_f,
-            is_over,
-            is_under,
-            sigma=cfg.sigma,
-            forecast_bias=cfg.forecast_bias,
-        )
-        mid_price = (yes_bid + yes_ask) / 2 if yes_ask > 0 else yes_bid
-        if mid_price <= 0:
-            continue
-
-        edge = nws_prob - mid_price
-        fee = 0.07 * mid_price * (1 - mid_price)
-        net_ev = nws_prob * (1 - yes_ask) - (1 - nws_prob) * yes_ask - fee if yes_ask > 0 else 0
-        verdict = "STRONG" if net_ev > 0.05 else ("GOOD" if net_ev > 0.02 else ("MARGINAL" if net_ev > 0 else ""))
-
-        signals.append(
-            {
-                "ticker": market.get("ticker", ""),
-                "bucket": subtitle,
-                "date": forecast["date"],
-                "nws_high": forecast["high_f"],
-                "nws_prob": round(nws_prob * 100, 1),
-                "market_price": round(mid_price * 100, 1),
-                "edge": round(edge * 100, 1),
-                "net_ev_cents": round(net_ev * 100, 1),
-                "volume": int(volume),
-                "yes_bid": yes_bid,
-                "yes_ask": yes_ask,
-                "verdict": verdict,
-            }
-        )
-
-    signals.sort(key=lambda signal: signal["net_ev_cents"], reverse=True)
-    result = {
+    base = {
         "city": city_key,
         "city_label": cfg.label,
         "station": cfg.station,
-        "forecast": forecast,
-        "signals": signals,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
-    set_cached(f"signals_{city_key}", result)
+    forecasts = await fetch_nws_forecasts(city_key)
+    if not forecasts:
+        return {**base, "error": "NWS unavailable", "events": []}
+
+    markets = await fetch_kalshi_markets(city_key)
+    today = datetime.now(ZoneInfo(_CITY_TZ.get(city_key, "America/New_York"))).date()
+    result = {**base, "events": build_event_signals(markets, forecasts, cfg, today)}
+    set_cached(f"events_{city_key}", result)
     return result
+
+
+async def compute_signals(city_key: str) -> dict[str, Any]:
+    """Flat result for the soonest future event — backward-compatible shape for the
+    web API (`{"signals": [...]}`). For full per-event output use compute_event_signals.
+    """
+    data = await compute_event_signals(city_key)
+    cfg = CITIES[city_key]
+    base = {
+        "city": city_key,
+        "city_label": cfg.label,
+        "station": cfg.station,
+        "generated_at": data.get("generated_at"),
+    }
+    if data.get("error"):
+        return {**base, "error": data["error"], "forecast": None, "signals": []}
+    events = data.get("events", [])
+    if not events:
+        return {**base, "forecast": None, "signals": [], "note": "No future events with available forecast."}
+    event = events[0]
+    return {
+        **base,
+        "event_ticker": event["event_ticker"],
+        "date": event["date"],
+        "forecast": event["forecast"],
+        "signals": event["signals"],
+    }
 
 
 def format_weather_signals(data: dict[str, Any]) -> str:
@@ -254,20 +379,48 @@ def format_weather_signals(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_event_signals(data: dict[str, Any]) -> str:
+    """Per-event signal blocks for one city. Only liquid markets get a verdict."""
+    lines = [f"# Weather Edge — {data['city_label']}", f"Station: {data['station']}", ""]
+    if data.get("error"):
+        return f"Error: {data['error']}"
+    events = data.get("events", [])
+    if not events:
+        lines.append("No future events with an available forecast.")
+        return "\n".join(lines)
+    for event in events:
+        forecast = event["forecast"]
+        lines.append(f"## {event['date']} — forecast {forecast['high_f']}°F ({forecast['forecast']})")
+        tradeable = [signal for signal in event["signals"] if signal.get("verdict")]
+        if not tradeable:
+            lines.append("- No positive-EV signals on liquid markets.")
+        for signal in tradeable[:10]:
+            lines.append(
+                f"- [{signal['verdict']}] {signal['bucket']} | NWS {signal['nws_prob']}% vs market "
+                f"{signal['market_price']}% | edge {signal['edge']:+.1f} pts | EV {signal['net_ev_cents']:+.1f}c "
+                f"| vol {signal['volume']:,}"
+            )
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def format_all_signals(items: list[tuple[str, dict[str, Any]]]) -> str:
-    summaries: list[tuple[float, str, dict[str, Any]]] = []
+    summaries: list[tuple[float, str, str, dict[str, Any]]] = []
     for city_label, data in items:
-        for signal in data.get("signals", [])[:5]:
-            if signal.get("verdict"):
-                summaries.append((signal["net_ev_cents"], city_label, signal))
+        for event in data.get("events", []):
+            for signal in event["signals"]:
+                if signal.get("verdict"):
+                    summaries.append((signal["net_ev_cents"], city_label, event["date"], signal))
     summaries.sort(key=lambda row: row[0], reverse=True)
-    lines = ["# Weather Edge — Full Scan", ""]
-    for _, city_label, signal in summaries[:15]:
+    lines = ["# Weather Edge — Full Scan (liquid markets, future events only)", ""]
+    for _, city_label, event_date, signal in summaries[:15]:
         lines.append(
-            f"- {city_label}: [{signal['verdict']}] {signal['bucket']} | market {signal['market_price']}% | edge {signal['edge']:+.1f} pts | EV {signal['net_ev_cents']:+.1f}c"
+            f"- {city_label} {event_date}: [{signal['verdict']}] {signal['bucket']} | market "
+            f"{signal['market_price']}% | edge {signal['edge']:+.1f} pts | EV {signal['net_ev_cents']:+.1f}c "
+            f"| vol {signal['volume']:,}"
         )
     if len(lines) == 2:
-        lines.append("No positive-EV signals found across supported cities.")
+        lines.append("No positive-EV signals on liquid future-event markets across supported cities.")
     return "\n".join(lines)
 
 
