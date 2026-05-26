@@ -42,17 +42,18 @@ class CityConfig:
 # from their settlement stations (Miami was in the Everglades, Chicago on the cool
 # lakefront, LA inland Downtown) — the dominant source of phantom forecast "edge".
 # Biases were reset to 0.0 after the grid fix (old values were tuned to the wrong grids).
-# sigma/bias calibration 2026-05-25 from Kalshi market-implied dispersion (1-day sample,
-# not a forecast-error backtest): NYC sigma 3.0->2.2 (center already matched market mode);
-# LA sigma 3.5->2.0 + bias 0->+2.0 (corrected LAX grid ran ~2.6F cool vs market mean and
-# the prior day's realized high; +2.0 closes ~75% of the gap as a conservative prior).
-# Re-validate sigma/bias against realized settlement history when available.
+# sigma/bias calibrated 2026-05-25 to Kalshi market-implied dispersion (1-day sample, not a
+# forecast-error backtest), in two passes after observing residual phantom tail edges:
+# NYC sigma 3.0->2.0 (center matched market mode; tightened to the book's ~1.9 dispersion).
+# LA sigma 3.5->1.8 + bias 0->+2.5 (corrected LAX grid ran ~2.6F cool vs market mean 66.6
+# and prior-day realized 69-70F; +2.5 recenters to the market, 1.8 matches its tight spread).
+# Re-validate sigma/bias against realized settlement history when a multi-day sample exists.
 CITIES: dict[str, CityConfig] = {
-    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 34, 45, "KXHIGHNY", 2.2, 0.0),
+    "nyc": CityConfig("nyc", "New York City", "Central Park", "KNYC", "OKX", 34, 45, "KXHIGHNY", 2.0, 0.0),
     "chicago": CityConfig("chicago", "Chicago", "Midway", "KMDW", "LOT", 72, 69, "KXHIGHCHI", 3.0, 0.0),
     "denver": CityConfig("denver", "Denver", "Denver", "KDEN", "BOU", 75, 66, "KXHIGHDEN", 4.0, 0.0),
     "miami": CityConfig("miami", "Miami", "MIA Airport", "KMIA", "MFL", 106, 51, "KXHIGHMIA", 3.5, 0.0),
-    "la": CityConfig("la", "Los Angeles", "Los Angeles (LAX)", "KLAX", "LOX", 148, 41, "KXHIGHLAX", 2.0, 2.0),
+    "la": CityConfig("la", "Los Angeles", "Los Angeles (LAX)", "KLAX", "LOX", 148, 41, "KXHIGHLAX", 1.8, 2.5),
 }
 
 # City-local timezones — used to decide which event is "today" (settling, high
